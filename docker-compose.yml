@@ -1,0 +1,22 @@
+services:
+  yaw-api:
+    build: .
+    image: yaw-diagnosis-api:1.0.0
+    container_name: yaw-diagnosis-api
+    ports:
+      - "8000:8000"
+    environment:
+      # SQLite 文件路径；容器内 /data 由命名卷持久化
+      YAW_DB_PATH: /data/yaw.db
+    volumes:
+      - yaw-data:/data
+    restart: unless-stopped
+    healthcheck:
+      test: ["CMD", "python", "-c",
+             "import urllib.request,sys; sys.exit(0 if urllib.request.urlopen('http://127.0.0.1:8000/health', timeout=2).status==200 else 1)"]
+      interval: 15s
+      timeout: 3s
+      retries: 5
+
+volumes:
+  yaw-data:
