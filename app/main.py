@@ -125,6 +125,8 @@ def create_segment(body: SegmentIn):
             speed_limit=body.speed_limit,
             readings=[(r.t, r.mod_angle) for r in body.readings],
         )
+        # 主档、诊断、读数、首报流水在同一事务内写入；任一步失败整体回滚，
+        # 不会留下没有流水的主档。
         conn.execute(
             "INSERT INTO segments (segment_id, t_start, t_end, angle_start, "
             "angle_end, speed_limit, diagnosis) VALUES (?, ?, ?, ?, ?, ?, ?)",
@@ -132,14 +134,22 @@ def create_segment(body: SegmentIn):
              body.angle_end, body.speed_limit,
              json.dumps(diagnosis, ensure_ascii=False)),
         )
-        for r in body.readings:
-            conn.execute(
-                "INSERT INTO readings (segment_id, t, mod_angle) "
-                "VALUES (?, ?, ?)",
-                (body.segment_id, r.t, r.mod_angle))
-            db.insert_audit(conn, segment_id=body.segment_id, t=r.t,
-                            mod_angle=r.mod_angle, action="initial",
-                            reason=None, payload=payload)
+        if body.readings:
+            # 带逐点读数的首报：每个读数一条 initial（行为与旧版一致）。
+            for r in body.readings:
+                conn.execute(
+                    "INSERT INTO readings (segment_id, t, mod_angle) "
+                    "VALUES (?, ?, ?)",
+                    (body.segment_id, r.t, r.mod_angle))
+                db.insert_audit(conn, segment_id=body.segment_id, t=r.t,
+                                mod_angle=r.mod_angle, action="initial",
+                                reason=None, payload=payload)
+        else:
+            # 只带首尾实测的首报：同样留一条 initial，readings 为 []，
+            # payload 仍为包含全部首报字段的 JSON 字符串。
+            db.insert_audit(conn, segment_id=body.segment_id, t=None,
+                            mod_angle=None, action="initial", reason=None,
+                            payload=payload)
         segment = db.segment_row_to_dict(
             db.get_segment(conn, body.segment_id))
         segment["readings"] = [
@@ -227,7 +237,7 @@ def get_audit(segment_id: str):
                                 detail=f"segment_id={segment_id} 不存在")
         rows = conn.execute(
             "SELECT id, t, mod_angle, action, reason, payload, created_at "
-            "FROM readings_audit WHERE segment_id = ? ORDER BY id",
+            "FROM readings_audit WHERE segment_id = ? ORDER BY seq, id",
             (segment_id,)).fetchall()
         return {"segment_id": segment_id, "entries": [dict(r) for r in rows]}
 

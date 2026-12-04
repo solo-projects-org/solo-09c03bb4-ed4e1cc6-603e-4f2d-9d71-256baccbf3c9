@@ -21,6 +21,10 @@
 - 支持成批补报/更正中间读数：同一 `(分段, 时刻)` 只保留一条（UPSERT）；
   批内同一时刻出现不同值（或重复）→ **整批退回**，原档与诊断不变。
 - 轨迹无解也留档；无效批次沿用原档和诊断，并在审计表留 `reject` 记录。
+- **每次首报都至少留一条 `initial` 流水**：即使 `readings` 为空（只带首尾
+  实测），也写一条 `t/mod_angle` 为 `null` 的 `initial`，其 `payload` 是包含
+  全部首报字段的 JSON 字符串（`readings` 为 `[]`）。首报流水与主档、诊断、
+  读数在同一事务内写入，流水写失败则整笔回滚，不会留下没有流水的主档。
 - **不提供任何删除接口**；所有报送/更正/拒收写入只追加的审计表。
 
 ## 诊断算法（精确，O(n)，不为每个候选重验全段）
@@ -79,6 +83,23 @@ curl -X POST http://localhost:8000/segments \
   }'
 ```
 
+只带首尾实测、暂不报中间读数（`readings` 为空）也可以报送，同样返回 201，
+并在审计流水里留一条 `initial`（`t`/`mod_angle` 为 `null`，payload 的
+`readings` 为 `[]`）：
+
+```bash
+curl -X POST http://localhost:8000/segments \
+  -H 'Content-Type: application/json' \
+  -d '{
+    "segment_id": "seg-demo-empty",
+    "t_start": 0, "t_end": 60,
+    "angle_start": 0, "angle_end": 10,
+    "speed_limit": 60,
+    "readings": []
+  }'
+```
+
+
 响应中 `diagnosis.status` 为 `single_point`，`candidates: [120]`——
 检修员应先查 120 秒那条读数。状态取值：
 
@@ -129,13 +150,30 @@ curl http://localhost:8000/segments/seg-demo-1/audit
 # 动作：initial（首次报送）/ upsert（补报更正）/ reject（无效批次退回）
 ```
 
+空读数首报的分段，流水首条即为该次首报；后续补报的 `upsert` 排在其后：
+
+```bash
+curl http://localhost:8000/segments/seg-demo-empty/audit
+# {"segment_id":"seg-demo-empty","entries":[
+#   {"id":1,"t":null,"mod_angle":null,"action":"initial","reason":null,
+#    "payload":"{\"segment_id\": \"seg-demo-empty\", ..., \"readings\": []}",
+#    "created_at":"..."},
+#   {"id":2,"t":30,"mod_angle":5,"action":"upsert", ...}]}
+```
+
+> 历史库兼容：旧版本在 `readings=[]` 时不写 `initial`。服务启动时会自动迁移——
+> 为缺少 `initial` 流水的旧分段补录一条（payload 的 `readings` 为 `[]`，
+> `created_at` 取建段时间），并通过表内显式排序号 `seq` 让补录条排在该分段
+> 既有流水之前；既有流水的 `id`、内容与相对顺序完全不变。迁移幂等，重启不会
+> 补出多条；原本带逐点首报（每点一条 `initial`）的分段不受影响。
+
 ## 数据模型（SQLite）
 
 | 表               | 作用                                                         |
 |------------------|--------------------------------------------------------------|
 | `segments`       | 分段主档 + 持久化 `diagnosis`（随每次读数变更重算并更新）    |
 | `readings`       | 当前生效中间读数，主键 `(segment_id, t)`，同刻天然只留一条   |
-| `readings_audit` | 只追加流水：报送/更正/拒收，含原因与原始 payload，不删除     |
+| `readings_audit` | 只追加流水：报送/更正/拒收，含原因与原始 payload，不删除；`seq` 为稳定排序号，空读数首报与旧库补录的 `initial` 都排在该分段流水最前 |
 
 ## 测试
 
@@ -146,4 +184,7 @@ PYTHONPATH=. python -m pytest tests/ -q
 
 测试包含：求解器单元测试、窄边（预算 <180°）回归、负角度/多圈场景、
 与独立暴力枚举器的随机交叉验证，以及 API 端到端（留档、UPSERT、
-整批退回、审计、无删除路由）。
+整批退回、审计、无删除路由）。另含 `tests/test_initial_audit.py`：
+空读数首报的 `initial` 留档与 JSON 字符串 payload、流水写入失败的同事务
+回滚（不留主档）、反复查档/重启的编号稳定与不重复补录，以及旧 SQLite 库
+（无 `seq` 列、缺 `initial`、已补报读数）的启动迁移回归。
